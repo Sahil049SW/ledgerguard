@@ -13,3 +13,6 @@
 7. Same-second subscription updates (`dedup_fingerprint` merging two distinct updates in the same second).
 8. Unmapped historical canceled prices failing `/reconcile` (keep fail-fast on active subscriptions; log/skip unmapped canceled historical subscriptions).
 9. Partial reconciliation runs not surfacing already-committed auto-restores/resolved rows if a later Stripe call fails mid-run.
+
+## Added to Dec 20 Pre-Launch Patch (#8)
+8. **stripe_adapter.py / reconciler.py / report.py (unmapped final prices):** Skip unmapped prices *only* on final statuses (`canceled`, `incomplete_expired`) while failing fast on all non-final statuses (`active`, `trialing`, `past_due`, `unpaid`, `paused`, `incomplete`). Keep the record with `plan=None` (do not drop it), apply the same rule in both `list_subscriptions` and `retrieve_subscription`, and surface skipped counts per unmapped price in the daily drift report.
