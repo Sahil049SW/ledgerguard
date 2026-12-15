@@ -94,7 +94,15 @@ class LedgerGuardEngine:
                     (event_id, fingerprint, etype, obj_id, created_ts, raw_body.decode("utf-8")),
                 )
             except sqlite3.IntegrityError:
-                return "duplicate_ignored"
+                # Seen before (same event_id or Stripe twin). Only ignore it if it was actually projected:
+                # a redelivery after a failed projection (e.g. Stripe API down -> 502) must project now.
+                existing = conn.execute(
+                    "SELECT event_id, processed FROM webhook_inbox WHERE event_id = ? OR dedup_fingerprint = ?",
+                    (event_id, fingerprint),
+                ).fetchone()
+                if existing is None or existing["processed"]:
+                    return "duplicate_ignored"
+                event_id = existing["event_id"]
 
         # Treat webhook strictly as a hint -> re-read canonical state from Stripe API under per-customer lock
         self.project_subscription(customer_id=customer_id, sub_id=obj_id, event_id=event_id)
