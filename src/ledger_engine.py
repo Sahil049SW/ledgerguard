@@ -1,0 +1,133 @@
+import hmac
+import hashlib
+import json
+import sqlite3
+import threading
+from typing import Dict, Any, Protocol, Optional
+
+PLAN_MRR = {"free": 0, "basic": 29, "pro": 99}
+
+
+class StripeClientProtocol(Protocol):
+    def retrieve_subscription(self, sub_id: str) -> Dict[str, Any]: ...
+    def list_subscriptions(self) -> list[Dict[str, Any]]: ...
+
+
+class LedgerGuardEngine:
+    def __init__(self, db_path: str, webhook_secret: str, stripe_client: StripeClientProtocol):
+        self.db_path = db_path
+        self.webhook_secret = webhook_secret.encode("utf-8")
+        self.stripe_client = stripe_client
+        self._locks: Dict[str, threading.Lock] = {}
+        self._global_lock = threading.Lock()
+        self._init_db()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._conn() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS webhook_inbox (
+                    event_id TEXT PRIMARY KEY,
+                    dedup_fingerprint TEXT UNIQUE NOT NULL,
+                    event_type TEXT NOT NULL,
+                    object_id TEXT NOT NULL,
+                    created_ts INTEGER NOT NULL,
+                    raw_payload TEXT NOT NULL,
+                    processed INTEGER DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS local_entitlements (
+                    customer_id TEXT PRIMARY KEY,
+                    subscription_id TEXT,
+                    plan TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    mrr_cents INTEGER NOT NULL,
+                    updated_from_sub_version INTEGER DEFAULT 0
+                );
+                """
+            )
+
+    def _customer_lock(self, customer_id: str) -> threading.Lock:
+        with self._global_lock:
+            if customer_id not in self._locks:
+                self._locks[customer_id] = threading.Lock()
+            return self._locks[customer_id]
+
+    def verify_signature(self, raw_body: bytes, signature_header: str) -> bool:
+        # Stripe-style t=timestamp,v1=hex_digest verification
+        parts = dict(item.split("=", 1) for item in signature_header.split(",") if "=" in item)
+        ts = parts.get("t", "")
+        v1 = parts.get("v1", "")
+        if not ts or not v1:
+            return False
+        signed_payload = f"{ts}.".encode("utf-8") + raw_body
+        expected = hmac.new(self.webhook_secret, signed_payload, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, v1)
+
+    def ingest_webhook(self, raw_body: bytes, signature_header: str) -> str:
+        if not self.verify_signature(raw_body, signature_header):
+            raise ValueError("Invalid Stripe webhook signature")
+
+        event = json.loads(raw_body.decode("utf-8"))
+        event_id = event["id"]
+        etype = event["type"]
+        created_ts = int(event.get("created", 0))
+        obj = event["data"]["object"]
+        obj_id = obj["id"]
+        customer_id = obj["customer"]
+
+        # Secondary dedup key prevents Stripe's duplicate Event objects for one state change
+        fingerprint = f"{obj_id}:{etype}:{created_ts}"
+
+        with self._conn() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO webhook_inbox (event_id, dedup_fingerprint, event_type, object_id, created_ts, raw_payload)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (event_id, fingerprint, etype, obj_id, created_ts, raw_body.decode("utf-8")),
+                )
+            except sqlite3.IntegrityError:
+                return "duplicate_ignored"
+
+        # Treat webhook strictly as a hint -> re-read canonical state from Stripe API under per-customer lock
+        self.project_subscription(customer_id=customer_id, sub_id=obj_id, event_id=event_id)
+        return "projected"
+
+    def project_subscription(self, customer_id: str, sub_id: str, event_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._customer_lock(customer_id):
+            live_sub = self.stripe_client.retrieve_subscription(sub_id)
+            status = live_sub["status"]
+            plan = live_sub["plan"] if status in ("active", "trialing") else "free"
+            mrr_cents = PLAN_MRR.get(plan, 0) * 100
+
+            with self._conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO local_entitlements (customer_id, subscription_id, plan, status, mrr_cents)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(customer_id) DO UPDATE SET
+                        subscription_id = excluded.subscription_id,
+                        plan = excluded.plan,
+                        status = excluded.status,
+                        mrr_cents = excluded.mrr_cents
+                    """,
+                    (customer_id, sub_id, plan, status, mrr_cents),
+                )
+                if event_id:
+                    conn.execute("UPDATE webhook_inbox SET processed = 1 WHERE event_id = ?", (event_id,))
+
+            return {"customer_id": customer_id, "plan": plan, "status": status, "mrr_cents": mrr_cents}
+
+    def get_entitlement(self, customer_id: str) -> Optional[Dict[str, Any]]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM local_entitlements WHERE customer_id = ?", (customer_id,)
+            ).fetchone()
+            return dict(row) if row else None
