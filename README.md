@@ -29,7 +29,7 @@ $ python3 scripts/demo.py
   Stripe ──webhook──▶ POST /webhooks/stripe
                           │ 1. verify Stripe-Signature (HMAC-SHA256)            → 401 if bad
                           │ 2. insert into webhook_inbox, dedup on event_id
-                          │    AND object:type:created (Stripe's twin events)   → duplicate_ignored
+                          │    AND object:type:created:payload (Stripe's twins) → duplicate_ignored
                           │    (unless the earlier projection failed: then it is retried)
                           ▼
                     per-customer lock ──▶ retrieve_subscription() from the Stripe API
@@ -59,7 +59,7 @@ Loop 1 fixes failure 1 as it happens. Loop 2 catches failures 2 and 3, along wit
 - **Revocations never auto-apply.** Removing access from someone who is actually paying is the worst mistake a billing system can make. `ghost_access` repairs wait in `repair_queue` as `pending_approval`. Only `locked_out_payer` restores, which give access to a confirmed payer, are applied automatically.
 - **Approval re-checks Stripe first.** If the customer reactivated or resubscribed between detection and approval, the repair becomes `aborted_stale` and changes nothing.
 - **Reconciliation shares the webhook lock.** Detection, queueing and applying all hold the same per-customer `threading.Lock` as webhook projection. For this reason reconciliation runs **inside the API process** (`POST /reconcile`), not as a separate cron job.
-- **Fail fast, never guess.** A Stripe 429, 5xx or network error aborts the request with `502`. A price that can't be mapped to a plan is an error too, with one exception: a subscription in a final status (`canceled`, `incomplete_expired`) on a retired price is kept with `plan: None` and counted under "Skipped subscriptions" in the drift report, because it grants no access. LedgerGuard never books $0 MRR silently or skips records after a partial API failure.
+- **Fail fast, never guess.** A Stripe 429, 5xx or network error aborts the request with `502`. If reconciliation dies partway, the `502` body's `partial` lists the restores and resolved repairs it had already committed, and the same list is logged. A price that can't be mapped to a plan is an error too, with one exception: a subscription in a final status (`canceled`, `incomplete_expired`) on a retired price is kept with `plan: None` and counted under "Skipped subscriptions" in the drift report, because it grants no access. LedgerGuard never books $0 MRR silently or skips records after a partial API failure.
 - **One pending repair per (customer, drift type).** Re-running reconciliation updates the existing pending row instead of adding duplicates. If the drift goes away on its own, the row is closed as `resolved`.
 
 ## Quickstart (zero dependencies)
@@ -67,9 +67,36 @@ Loop 1 fixes failure 1 as it happens. Loop 2 catches failures 2 and 3, along wit
 Requires Python 3.10+ and nothing else: stdlib `sqlite3`, `http.server` and `urllib`. It runs in well under 100 MB of RAM. The only extra package is `pytest`, for running the tests.
 
 ```bash
-python3 -m pytest -q          # 49 tests
+python3 -m pytest -q          # 125 tests
 python3 scripts/demo.py       # side-by-side demo, simulated Stripe, no network or API key
 ```
+
+### Read-only audit (one command, nothing installed)
+
+Runs one reconciliation against a live Stripe account and prints the Markdown MRR drift report: ghost-access leak, locked-out payers, plan mismatches, duplicate subscriptions. It only sends `GET` requests to Stripe, keeps its working database in a temporary directory that is deleted afterwards, and auto-applies nothing.
+
+```bash
+# A restricted key (rk_...) with "Subscriptions: Read" is enough. Prefer the env var over --stripe-key.
+export STRIPE_API_KEY=rk_live_...
+
+python3 scripts/audit.py --local-csv entitlements.csv --out-dir audit/
+```
+
+`entitlements.csv` is an export of who your app thinks is paying:
+
+```csv
+customer_id,subscription_id,plan,status
+cus_P1x2,sub_1Qa9,pro,active
+cus_P1x3,,free,canceled
+```
+
+- **List every customer with a Stripe subscription, past or present.** A paying Stripe customer missing from the CSV shows up as `locked_out_payer`. A customer with paid access in the CSV but no live Stripe subscription (comped or internal accounts included) shows up as `ghost_access`.
+- `customer_id` and `subscription_id` are Stripe's ids (`cus_…`, `sub_…`), not your app's internal ids. `subscription_id` may be empty.
+- `plan` is `free`, `basic` or `pro`. `status` must be one of Stripe's subscription statuses: `active`, `trialing` and `past_due` mean the customer has access; `canceled`, `unpaid`, `incomplete`, `incomplete_expired` and `paused` mean they don't.
+- Prices whose lookup key or `metadata.plan` isn't a plan name need a mapping: `--price-map price_1Qa9xYz=pro`, repeatable.
+- Without `--local-csv` the audit is **Stripe-only**: it seeds local state from Stripe and reports only duplicate subscriptions and skipped prices.
+- Dollar amounts use LedgerGuard's plan prices (`PLAN_MRR`: Basic $29, Pro $99), not the account's own prices.
+- Exit status: `0` report printed, `1` Stripe API error, `2` bad flags, CSV or missing key. `--out-dir` also writes `drift-report-YYYY-MM-DD.{md,json}`.
 
 ### Run the HTTP server
 
@@ -87,7 +114,7 @@ In Stripe, point a webhook endpoint at `https://<your-host>/webhooks/stripe` and
 |---|---|---|
 | `GET /health` | none | `{"status": "ok"}` |
 | `POST /webhooks/stripe` | `Stripe-Signature` | `200 {"result": "projected" \| "duplicate_ignored" \| "ignored_event_type"}`, `401` bad signature, `400` malformed event, `502` Stripe API failure |
-| `POST /reconcile` | admin | `{"report": {...}, "markdown": "..."}`. Optional body: `{"auto_restore_payers": false}` |
+| `POST /reconcile` | admin | `{"report": {...}, "markdown": "..."}`. Optional body: `{"auto_restore_payers": false}`. `502 {"error", "partial"}` if Stripe fails mid-run |
 | `POST /repairs/{repair_id}/approve` | admin | the updated `repair_queue` row (`approved_applied`, `aborted_stale`, …), `404` if unknown |
 | `GET /entitlements/{customer_id}` | admin | the `local_entitlements` row, `404` if none |
 
@@ -128,6 +155,7 @@ src/report.py             daily MRR drift report (Markdown + JSON)
 src/stripe_adapter.py     stdlib Stripe client with pagination
 src/api.py                stdlib HTTP server
 scripts/demo.py           one-command terminal demo
+scripts/audit.py          read-only drift audit against a live Stripe account
 tests/                    failure reproductions + both loops + report, adapter, API
 ```
 

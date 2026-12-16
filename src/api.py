@@ -30,7 +30,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import unquote
 
 from src.ledger_engine import LedgerGuardEngine
-from src.reconciler import LedgerReconciler
+from src.reconciler import LedgerReconciler, ReconciliationAborted
 from src.report import build_report, render_markdown, write_report
 from src.stripe_adapter import StripeAPIError, StripeHTTPClient
 
@@ -93,8 +93,11 @@ class LedgerGuardHandler(BaseHTTPRequestHandler):
             status, body = exc.status, {"error": str(exc)}
         except StripeAPIError as exc:
             # Fail fast: the caller (Stripe, a scheduler, an operator) should retry, never accept partial work.
+            # A reconciliation that died partway reports what it had already committed, so it is not invisible.
             log.warning("Stripe API failure on %s %s: %s", method, path, exc)
             status, body = HTTPStatus.BAD_GATEWAY, {"error": str(exc)}
+            if isinstance(exc, ReconciliationAborted):
+                body["partial"] = exc.partial
         except Exception:
             log.exception("Unhandled error on %s %s", method, path)
             status, body = HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal error"}

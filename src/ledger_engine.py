@@ -30,6 +30,20 @@ def canonical_subscription(subs: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     return entitled[0] if entitled else (ordered[-1] if ordered else None)
 
 
+def dedup_fingerprint(event: Dict[str, Any]) -> str:
+    """Secondary dedup key (event_id is the primary one) for Stripe's twin Event objects.
+
+    Stripe can emit two event ids for one state change; those carry identical `data`. Two *distinct* changes
+    to one subscription can share object, type and `created` second, but never their `data` (object snapshot
+    and previous_attributes), so the payload is part of the key. When in doubt this projects twice, which is
+    harmless: projection re-reads Stripe. Dropping a real update is not.
+    """
+    obj = event["data"]["object"]
+    payload = json.dumps(event["data"], sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{obj['id']}:{event['type']}:{int(event.get('created', 0))}:{digest}"
+
+
 def _accepts_customer_filter(fn) -> bool:
     try:
         params = inspect.signature(fn).parameters.values()
@@ -117,8 +131,7 @@ class LedgerGuardEngine:
         obj_id = obj["id"]
         customer_id = obj["customer"]
 
-        # Secondary dedup key prevents Stripe's duplicate Event objects for one state change
-        fingerprint = f"{obj_id}:{etype}:{created_ts}"
+        fingerprint = dedup_fingerprint(event)
 
         with self._conn() as conn:
             try:

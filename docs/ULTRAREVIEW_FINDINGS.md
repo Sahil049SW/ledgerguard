@@ -1,6 +1,6 @@
 # LedgerGuard Ultrareview Findings (Pre-Launch Patch)
 
-**Status (2026-12-16): #1–#6, #8 and #10 are applied** in the pre-launch patch commit; the freeze was lifted early. Regression tests: `tests/test_prelaunch_batch.py`. Still deferred to v0.1.1: #7 and #9.
+**Status (2026-12-16): all items are applied.** #1–#6, #8 and #10 are in the pre-launch patch commit (tests: `tests/test_prelaunch_batch.py`). #7 and #9 are in v0.1.1 (tests: `tests/test_dedup_and_partial_runs.py`), which also adds the read-only audit CLI, `scripts/audit.py`.
 
 ## Launch-Blocking Fixes (#1–#6 + #10 — execute Sun, Dec 20 before Dec 21–22 GitHub release)
 1. **ledger_engine.py (projection):** Decide entitlement across all of a customer's subscriptions (`active`/`trialing` beats `canceled`) so canceling an old subscription during a plan switch never overwrites the new active plan with `free`.

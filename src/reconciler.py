@@ -1,6 +1,10 @@
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional
 from src.ledger_engine import ENTITLED_STATUSES, LedgerGuardEngine, PLAN_MRR
+from src.stripe_adapter import StripeAPIError
+
+log = logging.getLogger("ledgerguard.reconciler")
 
 ACTIVE_STATUSES = ENTITLED_STATUSES  # same definition as webhook projection, or every run flags what it wrote
 
@@ -22,6 +26,65 @@ class DriftItem:
     stripe_plan: str
     mrr_delta_cents: int
     recommended_action: str
+
+
+@dataclass
+class _RunProgress:
+    """What a reconciliation run has committed so far. A customer's results are added only after that
+    customer's database transaction has committed, so an aborted run never reports rolled-back work."""
+
+    drifts: List[DriftItem] = field(default_factory=list)
+    repairs: List[Dict[str, Any]] = field(default_factory=list)
+    resolved: List[int] = field(default_factory=list)
+    skipped_by_price: Dict[str, set] = field(default_factory=dict)
+    current_customer: Optional[str] = None
+    customers_completed: int = 0
+
+    def result(self) -> Dict[str, Any]:
+        leak_cents = sum(d.mrr_delta_cents for d in self.drifts if d.drift_type == "ghost_access")
+        return {
+            "drift_count": len(self.drifts),
+            "ghost_access_leak_dollars": leak_cents / 100.0,
+            "total_mrr_at_risk_dollars": sum(d.mrr_delta_cents for d in self.drifts) / 100.0,
+            "repairs": self.repairs,
+            "resolved_repair_ids": sorted(self.resolved),
+            "skipped_unmapped_prices": [
+                {"price_id": price, "subscription_count": len(ids)}
+                for price, ids in sorted(self.skipped_by_price.items())
+            ],
+        }
+
+    def partial_result(self) -> Dict[str, Any]:
+        return {
+            **self.result(),
+            "failed_customer_id": self.current_customer,
+            "customers_completed": self.customers_completed,
+        }
+
+
+def _committed_summary(partial: Dict[str, Any]) -> str:
+    auto = sum(1 for r in partial["repairs"] if r["status"] == "auto_applied")
+    return (
+        f"committed before abort: {auto} auto-applied, {len(partial['repairs']) - auto} queued for approval, "
+        f"{len(partial['resolved_repair_ids'])} resolved"
+    )
+
+
+class ReconciliationAborted(StripeAPIError):
+    """A Stripe call failed partway through run_reconciliation().
+
+    Each customer's repairs commit as soon as that customer is done, so restores auto-applied and pending
+    repairs resolved for earlier customers are already in the database. `partial` is the run result for
+    exactly that committed work: the usual result keys plus `failed_customer_id` (None if the failure came
+    before any customer, e.g. the bulk list) and `customers_completed`. `status` is the Stripe HTTP status.
+    """
+
+    def __init__(self, cause: StripeAPIError, partial: Dict[str, Any]):
+        cid = partial["failed_customer_id"]
+        where = f"at customer {cid!r}" if cid is not None else "before any customer was processed"
+        super().__init__(f"reconciliation aborted {where} ({_committed_summary(partial)}): {cause}")
+        self.status = cause.status
+        self.partial = partial
 
 
 class LedgerReconciler:
@@ -48,14 +111,36 @@ class LedgerReconciler:
             )
 
     def run_reconciliation(self, auto_restore_payers: bool = True) -> Dict[str, Any]:
+        """Detect drift for every customer, queue repairs and auto-apply safe payer restores.
+
+        Raises ReconciliationAborted (a StripeAPIError) if a Stripe call fails partway; its `partial` lists
+        the work already committed. Any other error is logged with that same partial work and re-raised.
+        """
+        run = _RunProgress()
+        try:
+            self._reconcile_customers(run, auto_restore_payers)
+        except Exception as exc:
+            partial = run.partial_result()
+            log.error(
+                "reconciliation aborted at customer %r after %d completed customer(s): %s. "
+                "Committed before abort: repairs=%s resolved_repair_ids=%s",
+                partial["failed_customer_id"], partial["customers_completed"], exc,
+                [f"#{r['repair_id']} {r['customer_id']} {r['drift_type']} {r['status']}" for r in partial["repairs"]],
+                partial["resolved_repair_ids"],
+            )
+            if isinstance(exc, StripeAPIError):
+                raise ReconciliationAborted(exc, partial) from exc
+            raise
+        return run.result()
+
+    def _reconcile_customers(self, run: _RunProgress, auto_restore_payers: bool) -> None:
         # The bulk list is a cheap snapshot used to find candidates; it can be stale by the time
         # we act on it, so every candidate is re-read from Stripe under the customer's lock.
         subs_by_customer: Dict[str, List[Dict[str, Any]]] = {}
-        skipped_by_price: Dict[str, set] = {}
         for sub in self.engine.stripe_client.list_subscriptions():
             subs_by_customer.setdefault(sub["customer"], []).append(sub)
             if sub.get("unmapped_price") is not None:  # final-status sub the adapter could not map to a plan
-                skipped_by_price.setdefault(sub["unmapped_price"], set()).add(sub["id"])
+                run.skipped_by_price.setdefault(sub["unmapped_price"], set()).add(sub["id"])
 
         with self.engine._conn() as conn:
             local_customers = {
@@ -65,11 +150,8 @@ class LedgerReconciler:
             for row in conn.execute("SELECT customer_id, drift_type FROM repair_queue WHERE status = 'pending_approval'"):
                 pending_types.setdefault(row["customer_id"], set()).add(row["drift_type"])
 
-        drifts: List[DriftItem] = []
-        queued: List[Dict[str, Any]] = []
-        resolved: List[int] = []
-
         for cid in sorted(set(subs_by_customer) | local_customers):
+            run.current_customer = cid
             # Same lock as LedgerGuardEngine.project_subscription: a webhook projection for this
             # customer cannot interleave with detection, enqueueing or auto-applied repairs.
             with self.engine._customer_lock(cid):
@@ -78,12 +160,14 @@ class LedgerReconciler:
                     cid, subs_by_customer.get(cid, []), force_refresh=bool(customer_pending)
                 )
                 gone = customer_pending - {d.drift_type for d in customer_drifts}
+                customer_repairs: List[Dict[str, Any]] = []
+                customer_resolved: List[int] = []
                 if customer_drifts or gone:
-                    with self.engine._conn() as conn:
+                    with self.engine._conn() as conn:  # commits on exit, rolls back if anything raises
                         # Pending repairs whose drift no longer exists in live Stripe state are closed,
                         # so reports stop counting MRR that is no longer at risk.
                         for drift_type in sorted(gone):
-                            resolved += [
+                            customer_resolved += [
                                 r["repair_id"]
                                 for r in conn.execute(
                                     """
@@ -101,22 +185,12 @@ class LedgerReconciler:
                                 (cid, drift_type),
                             )
                         for d in customer_drifts:
-                            queued.append(self._enqueue_repair(conn, d, auto_restore_payers))
-                drifts.extend(customer_drifts)
-
-        total_leak_cents = sum(d.mrr_delta_cents for d in drifts if d.drift_type == "ghost_access")
-        total_at_risk_cents = sum(d.mrr_delta_cents for d in drifts)
-
-        return {
-            "drift_count": len(drifts),
-            "ghost_access_leak_dollars": total_leak_cents / 100.0,
-            "total_mrr_at_risk_dollars": total_at_risk_cents / 100.0,
-            "repairs": queued,
-            "resolved_repair_ids": sorted(resolved),
-            "skipped_unmapped_prices": [
-                {"price_id": price, "subscription_count": len(ids)} for price, ids in sorted(skipped_by_price.items())
-            ],
-        }
+                            customer_repairs.append(self._enqueue_repair(conn, d, auto_restore_payers))
+                # Committed: only now does this customer's work count as done.
+                run.drifts.extend(customer_drifts)
+                run.repairs.extend(customer_repairs)
+                run.resolved.extend(customer_resolved)
+            run.customers_completed += 1
 
     def _detect_customer_drift(
         self, cid: str, snapshot_subs: List[Dict[str, Any]], force_refresh: bool = False
