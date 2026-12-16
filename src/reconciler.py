@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional
-from src.ledger_engine import ENTITLED_STATUSES, LedgerGuardEngine, PLAN_MRR
+from src.ledger_engine import ENTITLED_STATUSES, LedgerGuardEngine, monthly_mrr_cents
 from src.stripe_adapter import StripeAPIError
 
 log = logging.getLogger("ledgerguard.reconciler")
@@ -26,6 +26,7 @@ class DriftItem:
     stripe_plan: str
     mrr_delta_cents: int
     recommended_action: str
+    stripe_mrr_cents: int = 0  # what the canonical Stripe subscription bills per month (0 if not entitled)
 
 
 @dataclass
@@ -225,7 +226,7 @@ class LedgerReconciler:
                     drift_type="duplicate_subscription",
                     local_plan=local_plan,
                     stripe_plan=active[0]["plan"],
-                    mrr_delta_cents=sum(PLAN_MRR.get(s["plan"], 0) * 100 for s in active[1:]),
+                    mrr_delta_cents=sum(self._monthly(s) for s in active[1:]),
                     recommended_action="flag_duplicate_sub_before_invoice",
                 )
             )
@@ -236,7 +237,7 @@ class LedgerReconciler:
 
         stripe_active = _is_active(sub)
         stripe_plan = _implied_plan(sub)
-        stripe_mrr = PLAN_MRR.get(stripe_plan, 0) * 100
+        stripe_mrr = self._monthly(sub) if stripe_active else 0
 
         local_active = local is not None and local["status"] in ACTIVE_STATUSES and local["plan"] != "free"
         local_mrr = local["mrr_cents"] if local else 0
@@ -265,6 +266,7 @@ class LedgerReconciler:
                     stripe_plan=stripe_plan,
                     mrr_delta_cents=stripe_mrr,
                     recommended_action="restore_paid_access",
+                    stripe_mrr_cents=stripe_mrr,
                 )
             )
         elif stripe_active and local_active and stripe_plan != local_plan:
@@ -277,6 +279,7 @@ class LedgerReconciler:
                     stripe_plan=stripe_plan,
                     mrr_delta_cents=abs(local_mrr - stripe_mrr),
                     recommended_action=f"sync_plan_to_{stripe_plan}",
+                    stripe_mrr_cents=stripe_mrr,
                 )
             )
         return drifts
@@ -321,7 +324,9 @@ class LedgerReconciler:
             repair_id = cur.lastrowid
 
         if is_safe_restore:
-            self._apply_entitlement_fix(conn, d.customer_id, d.subscription_id, d.stripe_plan, target_status)
+            self._apply_entitlement_fix(
+                conn, d.customer_id, d.subscription_id, d.stripe_plan, target_status, mrr_cents=d.stripe_mrr_cents
+            )
 
         return {
             "repair_id": repair_id,
@@ -341,13 +346,17 @@ class LedgerReconciler:
                 return row
 
             # Stripe may have changed between detection and approval: never apply a stale repair.
-            new_status = "aborted_stale" if self._repair_is_stale(row) else "approved_applied"
+            fresh = self._retrieve_or_none(row["subscription_id"])
+            new_status = "aborted_stale" if self._repair_is_stale(row, fresh) else "approved_applied"
             with self.engine._conn() as conn:
                 # A duplicate flag is an acknowledgement only: its row names the *extra* subscription and
                 # the primary's plan, and writing that over local_entitlements would repoint the customer.
                 if new_status == "approved_applied" and row["drift_type"] != "duplicate_subscription":
+                    # A restore or plan sync books what the re-read subscription bills; a revocation books 0.
+                    mrr_cents = self._monthly(fresh) if _is_active(fresh) and row["target_plan"] != "free" else None
                     self._apply_entitlement_fix(
-                        conn, row["customer_id"], row["subscription_id"], row["target_plan"], row["target_status"]
+                        conn, row["customer_id"], row["subscription_id"], row["target_plan"], row["target_status"],
+                        mrr_cents=mrr_cents,
                     )
                 conn.execute("UPDATE repair_queue SET status = ? WHERE repair_id = ?", (new_status, repair_id))
             return self._get_repair(repair_id)
@@ -359,9 +368,11 @@ class LedgerReconciler:
             raise ValueError(f"Repair {repair_id} not found")
         return dict(row)
 
-    def _repair_is_stale(self, row: Dict[str, Any]) -> bool:
-        fresh = self._retrieve_or_none(row["subscription_id"])
+    def _monthly(self, sub: Dict[str, Any]) -> int:
+        return monthly_mrr_cents(sub, self.engine.plan_mrr_cents)
 
+    def _repair_is_stale(self, row: Dict[str, Any], fresh: Optional[Dict[str, Any]]) -> bool:
+        """`fresh` is the repair's subscription as just re-read from Stripe (None if it no longer exists)."""
         if row["drift_type"] == "duplicate_subscription":
             # Stale once the extra subscription is no longer billing.
             return not _is_active(fresh)
@@ -393,8 +404,11 @@ class LedgerReconciler:
         except LookupError:
             return None
 
-    def _apply_entitlement_fix(self, conn, customer_id: str, sub_id: str, plan: str, status: str) -> None:
-        mrr_cents = PLAN_MRR.get(plan, 0) * 100
+    def _apply_entitlement_fix(
+        self, conn, customer_id: str, sub_id: str, plan: str, status: str, mrr_cents: Optional[int] = None
+    ) -> None:
+        if mrr_cents is None:  # no Stripe amount at hand: the plan's price (0 for free)
+            mrr_cents = self.engine.plan_mrr_cents.get(plan, 0)
         conn.execute(
             """
             INSERT INTO local_entitlements (customer_id, subscription_id, plan, status, mrr_cents)

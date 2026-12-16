@@ -5,6 +5,10 @@
 
 Subscriptions are normalized to the shape the engine and reconciler use:
     {"id", "customer", "plan", "status", "created"}
+plus `mrr_cents` when the price says what the subscription bills per month: a USD `unit_amount` on a
+recurring price, times the item's quantity, normalized to a month (year /12, week x52/12, day x365/12,
+divided by `interval_count`) and rounded half up. Tiered or metered prices (no unit_amount), other
+currencies and one-time prices carry no `mrr_cents`, so the engine falls back to its plan price map.
 
 `plan` must be one of PLAN_MRR's keys. It is resolved from the first subscription item's price,
 in this order: `price_to_plan[price.id]`, then `price.lookup_key`, then `price.metadata["plan"]`.
@@ -19,16 +23,19 @@ Every other status (`active`, `trialing`, `past_due`, `unpaid`, `paused`, `incom
 later) with an unmapped price still fails fast.
 """
 import json
+import math
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from fractions import Fraction
 from typing import Any, Callable, Dict, List, Optional
 
 from src.ledger_engine import PLAN_MRR
 
 DEFAULT_BASE_URL = "https://api.stripe.com/v1"
 FINAL_STATUSES = ("canceled", "incomplete_expired")
+MONTHS_PER_INTERVAL = {"month": Fraction(1), "year": Fraction(12), "week": Fraction(12, 52), "day": Fraction(12, 365)}
 
 
 class StripeAPIError(RuntimeError):
@@ -117,6 +124,9 @@ class StripeHTTPClient:
             "status": sub["status"],
             "created": int(sub.get("created") or 0),
         }
+        mrr_cents = _monthly_cents(items[0], price)
+        if mrr_cents is not None:
+            normalized["mrr_cents"] = mrr_cents
         if normalized["plan"] is None:
             if sub["status"] not in FINAL_STATUSES:
                 raise StripeAPIError(
@@ -134,6 +144,26 @@ class StripeHTTPClient:
             if candidate in PLAN_MRR:
                 return candidate
         return None
+
+
+def _monthly_cents(item: Dict[str, Any], price: Dict[str, Any]) -> Optional[int]:
+    amount = price.get("unit_amount")
+    recurring = price.get("recurring") or {}
+    months = MONTHS_PER_INTERVAL.get(recurring.get("interval"))
+    count = recurring.get("interval_count")
+    count = 1 if count is None else count
+    quantity = item.get("quantity")
+    quantity = 1 if quantity is None else quantity
+    usable = (
+        isinstance(amount, int) and not isinstance(amount, bool) and amount >= 0
+        and (price.get("currency") or "").lower() == "usd"  # the drift report is in USD: never mix currencies
+        and months is not None
+        and isinstance(count, int) and count >= 1
+        and isinstance(quantity, int) and quantity >= 0
+    )
+    if not usable:
+        return None
+    return math.floor(Fraction(amount * quantity) / (months * count) + Fraction(1, 2))  # round half up
 
 
 def _error_message(exc: urllib.error.HTTPError) -> str:

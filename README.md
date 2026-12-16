@@ -67,7 +67,7 @@ Loop 1 fixes failure 1 as it happens. Loop 2 catches failures 2 and 3, along wit
 Requires Python 3.10+ and nothing else: stdlib `sqlite3`, `http.server` and `urllib`. It runs in well under 100 MB of RAM. The only extra package is `pytest`, for running the tests.
 
 ```bash
-python3 -m pytest -q          # 125 tests
+python3 -m pytest -q          # 164 tests
 python3 scripts/demo.py       # side-by-side demo, simulated Stripe, no network or API key
 ```
 
@@ -79,7 +79,7 @@ Runs one reconciliation against a live Stripe account and prints the Markdown MR
 # A restricted key (rk_...) with "Subscriptions: Read" is enough. Prefer the env var over --stripe-key.
 export STRIPE_API_KEY=rk_live_...
 
-python3 scripts/audit.py --local-csv entitlements.csv --out-dir audit/
+python3 scripts/audit.py --local-csv entitlements.csv --plan-price basic=19 --plan-price pro=79 --out-dir audit/
 ```
 
 `entitlements.csv` is an export of who your app thinks is paying:
@@ -95,7 +95,8 @@ cus_P1x3,,free,canceled
 - `plan` is `free`, `basic` or `pro`. `status` must be one of Stripe's subscription statuses: `active`, `trialing` and `past_due` mean the customer has access; `canceled`, `unpaid`, `incomplete`, `incomplete_expired` and `paused` mean they don't.
 - Prices whose lookup key or `metadata.plan` isn't a plan name need a mapping: `--price-map price_1Qa9xYz=pro`, repeatable.
 - Without `--local-csv` the audit is **Stripe-only**: it seeds local state from Stripe and reports only duplicate subscriptions and skipped prices.
-- Dollar amounts use LedgerGuard's plan prices (`PLAN_MRR`: Basic $29, Pro $99), not the account's own prices.
+- **Set your real plan prices with `--plan-price PLAN=DOLLARS`** (monthly, repeatable, e.g. `--plan-price pro=79`; defaults are Basic $29, Pro $99). The CSV has no prices, so this is what prices your app-side rows, and therefore the ghost-access leak. Leave out the `$` (in bash, an unquoted `pro=$79` reaches the audit as `pro=9`); the prices in use are printed to stderr before the report.
+- Stripe subscriptions are priced at what they actually bill: the price's USD `unit_amount` × quantity, converted to a month (yearly ÷ 12, `interval_count` respected). Tiered or metered prices, other currencies and one-time prices fall back to the plan price.
 - Exit status: `0` report printed, `1` Stripe API error, `2` bad flags, CSV or missing key. `--out-dir` also writes `drift-report-YYYY-MM-DD.{md,json}`.
 
 ### Run the HTTP server
@@ -134,6 +135,8 @@ curl -s -H "Authorization: Bearer $LEDGERGUARD_ADMIN_TOKEN" localhost:8080/entit
 ### Mapping Stripe prices to plans
 
 Plans are `free`, `basic` and `pro` (`PLAN_MRR` in `src/ledger_engine.py`). Each subscription's first price is mapped to a plan by checking, in order: an explicit `price_to_plan={"price_123": "pro"}` passed to `StripeHTTPClient`, then the price's **lookup key**, then `metadata.plan`. A price that matches none of these raises an error.
+
+Monthly amounts come from Stripe where possible: a USD `unit_amount` on a recurring price, times the item's quantity, normalized to a month. Everything else is priced from the plan price table, which defaults to `PLAN_MRR` and can be overridden with `LedgerGuardEngine(..., plan_mrr_cents={"basic": 1900, "pro": 7900})`. The reconciler reads the same table from the engine.
 
 ## Repair lifecycle
 

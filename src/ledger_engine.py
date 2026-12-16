@@ -6,7 +6,8 @@ import sqlite3
 import threading
 from typing import Dict, Any, List, Protocol, Optional
 
-PLAN_MRR = {"free": 0, "basic": 29, "pro": 99}
+PLAN_MRR = {"free": 0, "basic": 29, "pro": 99}  # default monthly plan prices, in dollars
+DEFAULT_PLAN_MRR_CENTS = {plan: dollars * 100 for plan, dollars in PLAN_MRR.items()}
 
 # Statuses that keep paid access. past_due means Stripe is still retrying the card (dunning): the customer
 # is entitled until Stripe gives up and cancels, so no code path may revoke them for it.
@@ -16,6 +17,28 @@ ENTITLED_STATUSES = ("active", "trialing", "past_due")
 class StripeClientProtocol(Protocol):
     def retrieve_subscription(self, sub_id: str) -> Dict[str, Any]: ...
     def list_subscriptions(self, customer: Optional[str] = None) -> list[Dict[str, Any]]: ...
+
+
+def resolve_plan_mrr_cents(custom: Optional[Dict[str, int]] = None) -> Dict[str, int]:
+    """The default plan prices with `custom` (monthly cents per plan) merged over them, validated."""
+    prices = dict(DEFAULT_PLAN_MRR_CENTS)
+    for plan, cents in (custom or {}).items():
+        if plan not in PLAN_MRR:
+            raise ValueError(f"unknown plan {plan!r} in plan_mrr_cents (plans: {', '.join(PLAN_MRR)})")
+        if isinstance(cents, bool) or not isinstance(cents, int) or cents < 0:
+            raise ValueError(f"plan price for {plan!r} must be a non-negative integer number of cents, got {cents!r}")
+        prices[plan] = cents
+    if prices["free"] != 0:
+        raise ValueError("the free plan grants no paid access, so its price must be 0")
+    return prices
+
+
+def monthly_mrr_cents(sub: Dict[str, Any], plan_mrr_cents: Dict[str, int]) -> int:
+    """What an entitled subscription is worth per month: Stripe's own price when the adapter could derive one
+    (`mrr_cents`, from the price's unit_amount), else the plan's price from `plan_mrr_cents`."""
+    if sub.get("mrr_cents") is not None:
+        return int(sub["mrr_cents"])
+    return plan_mrr_cents.get(sub.get("plan"), 0)
 
 
 def canonical_subscription(subs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -53,8 +76,17 @@ def _accepts_customer_filter(fn) -> bool:
 
 
 class LedgerGuardEngine:
-    def __init__(self, db_path: str, webhook_secret: str, stripe_client: StripeClientProtocol):
+    def __init__(
+        self,
+        db_path: str,
+        webhook_secret: str,
+        stripe_client: StripeClientProtocol,
+        plan_mrr_cents: Optional[Dict[str, int]] = None,
+    ):
+        """`plan_mrr_cents` overrides the default monthly plan prices (in cents), e.g. {"pro": 7900}. It prices
+        subscriptions whose Stripe price has no usable unit_amount; LedgerReconciler uses the same map."""
         self.db_path = db_path
+        self.plan_mrr_cents = resolve_plan_mrr_cents(plan_mrr_cents)
         self.webhook_secret = webhook_secret.encode("utf-8")
         self.stripe_client = stripe_client
         self._locks: Dict[str, threading.Lock] = {}
@@ -169,7 +201,7 @@ class LedgerGuardEngine:
             chosen = canonical_subscription(subs)
             status = chosen["status"]
             plan = chosen["plan"] if status in ENTITLED_STATUSES else "free"
-            mrr_cents = PLAN_MRR.get(plan, 0) * 100
+            mrr_cents = monthly_mrr_cents(chosen, self.plan_mrr_cents) if status in ENTITLED_STATUSES else 0
             sub_id = chosen["id"]
 
             with self._conn() as conn:
