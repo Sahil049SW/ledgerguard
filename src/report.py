@@ -40,6 +40,9 @@ def build_report(
             )
         ]
 
+    # Final-status subscriptions on retired prices that the Stripe adapter skipped, counted per price.
+    skipped = [dict(e) for e in run_result.get("skipped_unmapped_prices", [])]
+
     return {
         "report_date": now.date().isoformat(),
         "generated_at": now.isoformat(timespec="seconds"),
@@ -53,10 +56,12 @@ def build_report(
             "pending_approval_count": len(pending),
             "pending_approval_mrr_cents": sum(p["mrr_delta_cents"] for p in pending),
             "local_booked_mrr_cents": booked_cents,
+            "skipped_unmapped_subscription_count": sum(e["subscription_count"] for e in skipped),
         },
         "by_drift_type": by_type,
         "pending_approvals": pending,
         "repairs_this_run": repairs,
+        "skipped_unmapped_prices": skipped,
     }
 
 
@@ -119,6 +124,19 @@ def render_markdown(report: Dict[str, Any]) -> str:
         ]
     else:
         lines.append("_None._")
+
+    if report["skipped_unmapped_prices"]:
+        lines += [
+            "",
+            "## Skipped subscriptions (unmapped prices)",
+            "",
+            "Canceled or expired subscriptions on prices LedgerGuard has no plan for. They grant no access, so "
+            "they were left out of drift detection rather than failing the run.",
+            "",
+            "| Price | Skipped subscriptions |",
+            "|---|---|",
+        ]
+        lines += [f"| {_cell(e['price_id'])} | {e['subscription_count']} |" for e in report["skipped_unmapped_prices"]]
 
     return "\n".join(lines) + "\n"
 

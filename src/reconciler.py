@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 from typing import Dict, Any, List, Optional
-from src.ledger_engine import LedgerGuardEngine, PLAN_MRR
+from src.ledger_engine import ENTITLED_STATUSES, LedgerGuardEngine, PLAN_MRR
 
-ACTIVE_STATUSES = ("active", "trialing")
+ACTIVE_STATUSES = ENTITLED_STATUSES  # same definition as webhook projection, or every run flags what it wrote
 
 
 def _is_active(sub: Optional[Dict[str, Any]]) -> bool:
@@ -51,8 +51,11 @@ class LedgerReconciler:
         # The bulk list is a cheap snapshot used to find candidates; it can be stale by the time
         # we act on it, so every candidate is re-read from Stripe under the customer's lock.
         subs_by_customer: Dict[str, List[Dict[str, Any]]] = {}
+        skipped_by_price: Dict[str, set] = {}
         for sub in self.engine.stripe_client.list_subscriptions():
             subs_by_customer.setdefault(sub["customer"], []).append(sub)
+            if sub.get("unmapped_price") is not None:  # final-status sub the adapter could not map to a plan
+                skipped_by_price.setdefault(sub["unmapped_price"], set()).add(sub["id"])
 
         with self.engine._conn() as conn:
             local_customers = {
@@ -110,6 +113,9 @@ class LedgerReconciler:
             "total_mrr_at_risk_dollars": total_at_risk_cents / 100.0,
             "repairs": queued,
             "resolved_repair_ids": sorted(resolved),
+            "skipped_unmapped_prices": [
+                {"price_id": price, "subscription_count": len(ids)} for price, ids in sorted(skipped_by_price.items())
+            ],
         }
 
     def _detect_customer_drift(
@@ -263,7 +269,9 @@ class LedgerReconciler:
             # Stripe may have changed between detection and approval: never apply a stale repair.
             new_status = "aborted_stale" if self._repair_is_stale(row) else "approved_applied"
             with self.engine._conn() as conn:
-                if new_status == "approved_applied":
+                # A duplicate flag is an acknowledgement only: its row names the *extra* subscription and
+                # the primary's plan, and writing that over local_entitlements would repoint the customer.
+                if new_status == "approved_applied" and row["drift_type"] != "duplicate_subscription":
                     self._apply_entitlement_fix(
                         conn, row["customer_id"], row["subscription_id"], row["target_plan"], row["target_status"]
                     )
@@ -292,7 +300,11 @@ class LedgerReconciler:
             if local_sub_id and local_sub_id != row["subscription_id"]:
                 if _is_active(self._retrieve_or_none(local_sub_id)):
                     return True
-            return _is_active(fresh)
+            if _is_active(fresh):
+                return True
+            # ...or on a subscription we have not projected yet (resubscribed under a new id, webhook
+            # still in flight): look at everything the customer has before taking access away.
+            return any(_is_active(s) for s in self.engine.customer_subscriptions(row["customer_id"]))
 
         # Restore / plan sync: only valid if Stripe still implies exactly the target plan.
         return _implied_plan(fresh) != row["target_plan"]

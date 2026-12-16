@@ -10,6 +10,13 @@ Subscriptions are normalized to the shape the engine and reconciler use:
 in this order: `price_to_plan[price.id]`, then `price.lookup_key`, then `price.metadata["plan"]`.
 A price that maps to none of them raises StripeAPIError rather than silently booking $0 MRR.
 LedgerGuard models one plan per subscription, so any further items (add-ons) are ignored.
+
+The one exception is a subscription in a final status (`canceled`, `incomplete_expired`): Stripe cannot
+revive it, and nothing reads the plan of a subscription that grants no access, so a retired price must not
+block reconciliation. Such a subscription is still returned, with `plan: None` and `unmapped_price` set to
+the price id, so ghost-access detection sees its status and the drift report can count what was skipped.
+Every other status (`active`, `trialing`, `past_due`, `unpaid`, `paused`, `incomplete`, or one Stripe adds
+later) with an unmapped price still fails fast.
 """
 import json
 import os
@@ -21,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional
 from src.ledger_engine import PLAN_MRR
 
 DEFAULT_BASE_URL = "https://api.stripe.com/v1"
+FINAL_STATUSES = ("canceled", "incomplete_expired")
 
 
 class StripeAPIError(RuntimeError):
@@ -62,9 +70,14 @@ class StripeHTTPClient:
             raise StripeNotFound("No such subscription: ''", 404)
         return self._normalize(self._get(f"/subscriptions/{urllib.parse.quote(sub_id, safe='')}"))
 
-    def list_subscriptions(self) -> List[Dict[str, Any]]:
-        """Every subscription, canceled ones included, following Stripe's starting_after pagination."""
+    def list_subscriptions(self, customer: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Every subscription, canceled ones included, following Stripe's starting_after pagination.
+
+        `customer` restricts the listing to one Stripe customer id (server-side filter).
+        """
         params = {"status": "all", "limit": str(self.page_size)}
+        if customer:
+            params["customer"] = customer
         subs: List[Dict[str, Any]] = []
         while True:
             page = self._get("/subscriptions", params)
@@ -97,25 +110,30 @@ class StripeHTTPClient:
         if not items:
             raise StripeAPIError(f"subscription {sub['id']} has no items to map to a plan")
         price = items[0].get("price") or {}
-        return {
+        normalized = {
             "id": sub["id"],
             "customer": customer,
-            "plan": self._plan_for(price, sub["id"]),
+            "plan": self._plan_for(price),
             "status": sub["status"],
             "created": int(sub.get("created") or 0),
         }
+        if normalized["plan"] is None:
+            if sub["status"] not in FINAL_STATUSES:
+                raise StripeAPIError(
+                    f"cannot map price {price.get('id')!r} on subscription {sub['id']} to a LedgerGuard plan "
+                    f"({', '.join(PLAN_MRR)}); set its lookup_key or pass price_to_plan"
+                )
+            normalized["unmapped_price"] = str(price.get("id") or "unknown")
+        return normalized
 
-    def _plan_for(self, price: Dict[str, Any], sub_id: str) -> str:
+    def _plan_for(self, price: Dict[str, Any]) -> Optional[str]:
         price_id = price.get("id")
         if price_id in self.price_to_plan:
             return self.price_to_plan[price_id]
         for candidate in (price.get("lookup_key"), (price.get("metadata") or {}).get("plan")):
             if candidate in PLAN_MRR:
                 return candidate
-        raise StripeAPIError(
-            f"cannot map price {price_id!r} on subscription {sub_id} to a LedgerGuard plan "
-            f"({', '.join(PLAN_MRR)}); set its lookup_key or pass price_to_plan"
-        )
+        return None
 
 
 def _error_message(exc: urllib.error.HTTPError) -> str:

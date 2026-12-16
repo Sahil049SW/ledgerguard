@@ -1,16 +1,41 @@
 import hmac
 import hashlib
+import inspect
 import json
 import sqlite3
 import threading
-from typing import Dict, Any, Protocol, Optional
+from typing import Dict, Any, List, Protocol, Optional
 
 PLAN_MRR = {"free": 0, "basic": 29, "pro": 99}
+
+# Statuses that keep paid access. past_due means Stripe is still retrying the card (dunning): the customer
+# is entitled until Stripe gives up and cancels, so no code path may revoke them for it.
+ENTITLED_STATUSES = ("active", "trialing", "past_due")
 
 
 class StripeClientProtocol(Protocol):
     def retrieve_subscription(self, sub_id: str) -> Dict[str, Any]: ...
-    def list_subscriptions(self) -> list[Dict[str, Any]]: ...
+    def list_subscriptions(self, customer: Optional[str] = None) -> list[Dict[str, Any]]: ...
+
+
+def canonical_subscription(subs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The one subscription that decides a customer's entitlement.
+
+    An entitled subscription always beats a non-entitled one (so cancelling the old subscription during a
+    plan switch cannot demote the new one); among entitled ones the oldest wins; if none is entitled the
+    newest is reported. Order is by Stripe's `created`, list order breaks ties.
+    """
+    ordered = sorted(subs, key=lambda s: s.get("created") or 0)
+    entitled = [s for s in ordered if s.get("status") in ENTITLED_STATUSES]
+    return entitled[0] if entitled else (ordered[-1] if ordered else None)
+
+
+def _accepts_customer_filter(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "customer" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
 
 
 class LedgerGuardEngine:
@@ -59,15 +84,26 @@ class LedgerGuardEngine:
             return self._locks[customer_id]
 
     def verify_signature(self, raw_body: bytes, signature_header: str) -> bool:
-        # Stripe-style t=timestamp,v1=hex_digest verification
-        parts = dict(item.split("=", 1) for item in signature_header.split(",") if "=" in item)
-        ts = parts.get("t", "")
-        v1 = parts.get("v1", "")
-        if not ts or not v1:
+        # Stripe-style t=timestamp,v1=hex_digest verification. During a webhook secret rotation Stripe
+        # signs with both secrets and sends several v1= entries: accept the event if any one matches.
+        pairs = [item.split("=", 1) for item in signature_header.split(",") if "=" in item]
+        ts = next((v for k, v in pairs if k == "t"), "")
+        candidates = [v for k, v in pairs if k == "v1" and v]
+        if not ts or not candidates:
             return False
         signed_payload = f"{ts}.".encode("utf-8") + raw_body
-        expected = hmac.new(self.webhook_secret, signed_payload, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, v1)
+        expected = hmac.new(self.webhook_secret, signed_payload, hashlib.sha256).hexdigest().encode("ascii")
+        return any(hmac.compare_digest(expected, c.encode("utf-8")) for c in candidates)
+
+    def customer_subscriptions(self, customer_id: str) -> List[Dict[str, Any]]:
+        """Every subscription (any status) the customer has in Stripe.
+
+        Uses the client's server-side `customer` filter when it has one; clients whose list_subscriptions()
+        takes no arguments are listed in full and filtered here.
+        """
+        lister = self.stripe_client.list_subscriptions
+        subs = lister(customer=customer_id) if _accepts_customer_filter(lister) else lister()
+        return [s for s in subs if s.get("customer") == customer_id]
 
     def ingest_webhook(self, raw_body: bytes, signature_header: str) -> str:
         if not self.verify_signature(raw_body, signature_header):
@@ -111,9 +147,17 @@ class LedgerGuardEngine:
     def project_subscription(self, customer_id: str, sub_id: str, event_id: Optional[str] = None) -> Dict[str, Any]:
         with self._customer_lock(customer_id):
             live_sub = self.stripe_client.retrieve_subscription(sub_id)
-            status = live_sub["status"]
-            plan = live_sub["plan"] if status in ("active", "trialing") else "free"
+            # The webhook only names one subscription. Entitlement belongs to the customer, so decide it
+            # across all of theirs; the live re-read replaces any (possibly stale) listed copy of that one.
+            listed = self.customer_subscriptions(customer_id)
+            subs = [live_sub if s.get("id") == live_sub["id"] else s for s in listed]
+            if all(s.get("id") != live_sub["id"] for s in listed):
+                subs.append(live_sub)
+            chosen = canonical_subscription(subs)
+            status = chosen["status"]
+            plan = chosen["plan"] if status in ENTITLED_STATUSES else "free"
             mrr_cents = PLAN_MRR.get(plan, 0) * 100
+            sub_id = chosen["id"]
 
             with self._conn() as conn:
                 conn.execute(

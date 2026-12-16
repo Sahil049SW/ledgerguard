@@ -37,6 +37,7 @@ from src.stripe_adapter import StripeAPIError, StripeHTTPClient
 log = logging.getLogger("ledgerguard.api")
 
 MAX_BODY_BYTES = 1024 * 1024  # Stripe events are far smaller; refuse anything bigger before reading it.
+DEFAULT_REQUEST_TIMEOUT = 10.0  # seconds a connection may sit idle or stall mid-request before it is dropped
 
 _APPROVE = re.compile(r"^/repairs/([^/]+)/approve$")
 _ENTITLEMENT = re.compile(r"^/entitlements/([^/]+)$")
@@ -58,8 +59,10 @@ class LedgerGuardServer(ThreadingHTTPServer):
         reconciler: Optional[LedgerReconciler] = None,
         admin_token: Optional[str] = None,
         report_dir: Optional[str] = None,
+        request_timeout: Optional[float] = DEFAULT_REQUEST_TIMEOUT,
     ):
         super().__init__(address, LedgerGuardHandler)
+        self.request_timeout = request_timeout  # applied to each connection's socket; None disables it
         self.engine = engine
         self.reconciler = reconciler or LedgerReconciler(engine)
         self.admin_token = admin_token
@@ -69,6 +72,12 @@ class LedgerGuardServer(ThreadingHTTPServer):
 class LedgerGuardHandler(BaseHTTPRequestHandler):
     server: LedgerGuardServer
     protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        # One thread serves each connection, so a client that connects and goes quiet (or trickles a body)
+        # would hold a thread forever. StreamRequestHandler turns `timeout` into a socket timeout.
+        self.timeout = self.server.request_timeout
+        super().setup()
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -193,7 +202,13 @@ class LedgerGuardHandler(BaseHTTPRequestHandler):
         if length > MAX_BODY_BYTES:
             self.close_connection = True  # don't read it; drop the connection after replying
             raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"body exceeds {MAX_BODY_BYTES} bytes")
-        return self.rfile.read(length) if length else b""
+        if not length:
+            return b""
+        try:
+            return self.rfile.read(length)
+        except TimeoutError:  # the client stopped sending mid-body
+            self.close_connection = True
+            raise ApiError(HTTPStatus.REQUEST_TIMEOUT, "timed out reading request body")
 
     def _read_json(self) -> Dict[str, Any]:
         raw = self._read_body()
@@ -237,6 +252,10 @@ def main(argv=None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--report-dir", default=None, help="also write each /reconcile report here")
+    parser.add_argument(
+        "--request-timeout", type=float, default=DEFAULT_REQUEST_TIMEOUT,
+        help="seconds before an idle or stalled connection is dropped (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
@@ -248,7 +267,10 @@ def main(argv=None) -> None:
         log.warning("LEDGERGUARD_ADMIN_TOKEN not set: admin routes are unauthenticated (bind to localhost only)")
 
     engine = LedgerGuardEngine(args.db, webhook_secret, StripeHTTPClient())  # reads STRIPE_API_KEY
-    server = LedgerGuardServer((args.host, args.port), engine, admin_token=admin_token, report_dir=args.report_dir)
+    server = LedgerGuardServer(
+        (args.host, args.port), engine, admin_token=admin_token, report_dir=args.report_dir,
+        request_timeout=args.request_timeout,
+    )
     log.info("LedgerGuard listening on http://%s:%d", *server.server_address[:2])
     try:
         server.serve_forever()

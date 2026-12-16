@@ -59,7 +59,7 @@ Loop 1 fixes failure 1 as it happens. Loop 2 catches failures 2 and 3, along wit
 - **Revocations never auto-apply.** Removing access from someone who is actually paying is the worst mistake a billing system can make. `ghost_access` repairs wait in `repair_queue` as `pending_approval`. Only `locked_out_payer` restores, which give access to a confirmed payer, are applied automatically.
 - **Approval re-checks Stripe first.** If the customer reactivated or resubscribed between detection and approval, the repair becomes `aborted_stale` and changes nothing.
 - **Reconciliation shares the webhook lock.** Detection, queueing and applying all hold the same per-customer `threading.Lock` as webhook projection. For this reason reconciliation runs **inside the API process** (`POST /reconcile`), not as a separate cron job.
-- **Fail fast, never guess.** A Stripe 429, 5xx or network error aborts the request with `502`. A price that can't be mapped to a plan is an error too. LedgerGuard never books $0 MRR silently or skips records after a partial API failure.
+- **Fail fast, never guess.** A Stripe 429, 5xx or network error aborts the request with `502`. A price that can't be mapped to a plan is an error too, with one exception: a subscription in a final status (`canceled`, `incomplete_expired`) on a retired price is kept with `plan: None` and counted under "Skipped subscriptions" in the drift report, because it grants no access. LedgerGuard never books $0 MRR silently or skips records after a partial API failure.
 - **One pending repair per (customer, drift type).** Re-running reconciliation updates the existing pending row instead of adding duplicates. If the drift goes away on its own, the row is closed as `resolved`.
 
 ## Quickstart (zero dependencies)
@@ -134,7 +134,7 @@ tests/                    failure reproductions + both loops + report, adapter, 
 ## Known limits
 
 - Locks are per process, so run **one** API process per ledger database.
-- Customers whose subscription is `past_due` (Stripe is still retrying payment) count as inactive and appear as `ghost_access`. Because that is a revocation, it waits for approval.
+- `past_due` (Stripe is still retrying payment) counts as still entitled: webhooks keep access and the reconciler does not flag it. If Stripe later cancels and that webhook is lost, the customer shows up as `ghost_access` and the revocation waits for approval.
 - One plan per subscription. Additional subscription items (add-ons) are not priced.
 
 ## Working with us: retainers

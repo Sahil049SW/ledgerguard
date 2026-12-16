@@ -153,7 +153,9 @@ def test_other_http_and_network_errors_raise_stripe_api_error():
 
 def test_engine_projects_from_live_api_not_webhook_payload(tmp_path):
     # Webhook claims Pro; Stripe's API says Basic. The engine must book Basic.
-    fake = FakeUrlopen(stripe_sub("sub_1", "cus_alice", lookup_key="basic", price_id="price_basic"))
+    live = stripe_sub("sub_1", "cus_alice", lookup_key="basic", price_id="price_basic")
+    # Projection re-reads the triggering sub, then lists the customer's subscriptions to decide entitlement.
+    fake = FakeUrlopen(live, {"object": "list", "has_more": False, "data": [live]})
     engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, StripeHTTPClient("sk_test", urlopen=fake))
     raw, sig = sign_payload({
         "id": "evt_1",
