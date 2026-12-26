@@ -1,8 +1,10 @@
 import hashlib
 import hmac
+import http.client
 import json
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -224,5 +226,14 @@ def test_routing_errors(api):
 
 
 def test_oversized_body_rejected_without_reading_it(api):
-    status, body = api.request("POST", "/reconcile", raw=b"x" * (MAX_BODY_BYTES + 1))
-    assert status == 413
+    parsed = urllib.parse.urlparse(api.base_url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.putrequest("POST", "/reconcile")
+        conn.putheader("Authorization", f"Bearer {api.token}")
+        conn.putheader("Content-Length", str(MAX_BODY_BYTES + 1))
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 413
+    finally:
+        conn.close()
