@@ -73,10 +73,19 @@ python3 scripts/demo.py       # side-by-side demo, simulated Stripe, no network 
 
 ### Read-only audit (one command, nothing installed)
 
-Runs one reconciliation against a live Stripe account and prints the Markdown MRR drift report: ghost-access leak, locked-out payers, plan mismatches, duplicate subscriptions. It only sends `GET` requests to Stripe, keeps its working database in a temporary directory that is deleted afterwards, and auto-applies nothing.
+Runs one reconciliation against a live Stripe account and prints the Markdown MRR drift report: ghost-access leak, locked-out payers, plan mismatches, duplicate subscriptions. It only sends `GET` requests to Stripe, keeps its working database in a temporary directory that is deleted afterwards, and auto-applies nothing. A restricted key (`rk_...`) with **`Subscriptions: Read` only** is all it needs; prefer the env var over `--stripe-key`.
+
+**30-second check for duplicate subscriptions** (zero prep, no CSV):
 
 ```bash
-# A restricted key (rk_...) with "Subscriptions: Read" is enough. Prefer the env var over --stripe-key.
+STRIPE_API_KEY=rk_live_... python3 scripts/audit.py
+```
+
+*(If your Stripe prices don't set `lookup_key` or `metadata.plan` to `free`/`basic`/`pro`, add `--price-map price_...=pro`.)*
+
+**Full entitlement drift** (ghost access, locked-out payers, plan mismatches, duplicates), using your app's entitlements CSV:
+
+```bash
 export STRIPE_API_KEY=rk_live_...
 
 python3 scripts/audit.py --local-csv entitlements.csv --plan-price basic=19 --plan-price pro=79 --out-dir audit/
@@ -102,7 +111,7 @@ cus_P1x3,,free,canceled
 ### Run the HTTP server
 
 ```bash
-export STRIPE_API_KEY=sk_live_...            # a restricted key with read access to Subscriptions is enough
+export STRIPE_API_KEY=sk_live_...            # a restricted key with Subscriptions: Read only is enough
 export STRIPE_WEBHOOK_SECRET=whsec_...       # from the Stripe webhook endpoint settings
 export LEDGERGUARD_ADMIN_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
 
@@ -167,6 +176,10 @@ tests/                    failure reproductions + both loops + report, adapter, 
 - Locks are per process, so run **one** API process per ledger database.
 - `past_due` (Stripe is still retrying payment) counts as still entitled: webhooks keep access and the reconciler does not flag it. If Stripe later cancels and that webhook is lost, the customer shows up as `ghost_access` and the revocation waits for approval.
 - One plan per subscription. Additional subscription items (add-ons) are not priced.
+
+## Working with us: Silent Failure Audit
+
+**$149 one-time Silent Failure Audit.** Run the read-only check locally yourself—or share `Subscriptions: Read` access (plus a scrubbed, non-PII status CSV for ghost-access/locked-out checks). We deliver the report within 48h and walk through it async or in a 15-minute review call. Prefer it fixed? We'll also quote a fixed-price fix PR.
 
 ## Working with us: retainers
 
