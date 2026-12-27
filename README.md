@@ -179,7 +179,13 @@ tests/                    failure reproductions + both loops + report, adapter, 
 
 ## Working with us: Silent Failure Audit
 
-**$149 one-time Silent Failure Audit.** Run the read-only check locally yourself—or share `Subscriptions: Read` access (plus a scrubbed, non-PII status CSV for ghost-access/locked-out checks). We deliver the report within 48h and walk through it async or in a 15-minute review call. Prefer it fixed? We'll also quote a fixed-price fix PR.
+**$149 one-time Silent Failure Audit.** Offer details: https://sahil-portfolio-14d.pages.dev/#silent-failure-audit
+
+Pay: https://wise.com/pay/r/13sEZQwK3deKoxU
+
+After paying, email your read-only GitHub repo link and Stripe read-only access (plus optional scrubbed non-PII status CSV) to `swainsahil079@gmail.com` to start the 48-hour clock.
+
+You can also run the read-only check locally yourself, or share `Subscriptions: Read` access (plus a scrubbed, non-PII status CSV for ghost-access/locked-out checks). We deliver the report within 48 hours and walk through it async or in a 15-minute review call. We can also quote a fixed-price fix PR.
 
 ## Working with us: retainers
 
