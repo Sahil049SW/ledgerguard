@@ -3,6 +3,7 @@ import hmac
 import http.client
 import json
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,7 +88,7 @@ def test_webhook_projects_then_dedups_without_admin_token(anon, stripe):
 
 
 def test_webhook_rejects_bad_or_missing_signature(anon, stripe):
-    status, body = anon.webhook(created_event("cus_1", "sub_1"), signature="t=1,v1=deadbeef")
+    status, body = anon.webhook(created_event("cus_1", "sub_1"), signature=f"t={int(time.time())},v1=deadbeef")
     assert (status, body["error"]) == (401, "Invalid Stripe webhook signature")
 
     raw = json.dumps(created_event("cus_1", "sub_1")).encode()
@@ -97,7 +98,8 @@ def test_webhook_rejects_bad_or_missing_signature(anon, stripe):
 
 def test_webhook_malformed_or_irrelevant_events(anon, stripe):
     raw = b"not json"  # validly signed, but not an event
-    sig = "t=1,v1=" + hmac.new(SECRET.encode(), b"1." + raw, hashlib.sha256).hexdigest()
+    ts = int(time.time())
+    sig = f"t={ts},v1=" + hmac.new(SECRET.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
     assert anon.request("POST", "/webhooks/stripe", raw=raw, headers={"Stripe-Signature": sig})[0] == 400
 
     status, body = anon.webhook({"id": "evt_inv", "type": "invoice.paid", "data": {"object": {"id": "in_1", "customer": "cus_1"}}})
@@ -235,5 +237,57 @@ def test_oversized_body_rejected_without_reading_it(api):
         conn.endheaders()
         resp = conn.getresponse()
         assert resp.status == 413
+    finally:
+        conn.close()
+
+
+def test_chunked_transfer_encoding_rejected(api, server):
+    parsed = urllib.parse.urlparse(api.base_url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.putrequest("POST", "/reconcile")
+        conn.putheader("Authorization", f"Bearer {api.token}")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 400
+        assert json.loads(resp.read()) == {"error": "chunked Transfer-Encoding is not supported"}
+        assert resp.getheader("Connection") == "close"
+    finally:
+        conn.close()
+    with server.engine._conn() as db:
+        assert db.execute("SELECT COUNT(*) FROM local_entitlements").fetchone()[0] == 0
+
+
+def test_duplicate_transfer_encoding_headers_rejected(api, server):
+    parsed = urllib.parse.urlparse(api.base_url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.putrequest("POST", "/reconcile")
+        conn.putheader("Authorization", f"Bearer {api.token}")
+        conn.putheader("Transfer-Encoding", "identity")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 400
+        assert json.loads(resp.read()) == {"error": "chunked Transfer-Encoding is not supported"}
+        assert resp.getheader("Connection") == "close"
+    finally:
+        conn.close()
+    with server.engine._conn() as db:
+        assert db.execute("SELECT COUNT(*) FROM local_entitlements").fetchone()[0] == 0
+
+
+def test_get_with_chunked_transfer_encoding_rejected(api):
+    parsed = urllib.parse.urlparse(api.base_url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.putrequest("GET", "/health")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 400
+        assert json.loads(resp.read()) == {"error": "chunked Transfer-Encoding is not supported"}
+        assert resp.getheader("Connection") == "close"
     finally:
         conn.close()

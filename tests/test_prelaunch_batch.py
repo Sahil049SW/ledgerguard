@@ -277,7 +277,8 @@ def test_adapter_list_subscriptions_filters_by_customer():
 
 # --- #5 every v1 signature is checked ---------------------------------------------------------------
 
-def _signature(raw, ts=1734300000, secret=SECRET):
+def _signature(raw, ts=None, secret=SECRET):
+    ts = int(time.time()) if ts is None else ts
     return hmac.new(secret.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
 
 
@@ -285,14 +286,15 @@ def _signature(raw, ts=1734300000, secret=SECRET):
 def test_any_matching_v1_signature_is_accepted(tmp_path, order):
     engine = _engine(tmp_path, FakeStripeAPI({}))
     raw = b'{"id": "evt_1"}'
-    good = _signature(raw)
-    old_secret_sig = _signature(raw, secret="whsec_old_rotated_out")
+    ts = int(time.time())
+    good = _signature(raw, ts=ts)
+    old_secret_sig = _signature(raw, ts=ts, secret="whsec_old_rotated_out")
     v1s = {
         "good_first": [good, old_secret_sig],
         "good_last": [old_secret_sig, good],
         "good_middle": [old_secret_sig, good, "0" * 64],
     }[order]
-    header = "t=1734300000," + ",".join(f"v1={v}" for v in v1s)
+    header = f"t={ts}," + ",".join(f"v1={v}" for v in v1s)
 
     assert engine.verify_signature(raw, header) is True
 
@@ -300,12 +302,36 @@ def test_any_matching_v1_signature_is_accepted(tmp_path, order):
 def test_signature_rejected_when_no_v1_matches_or_malformed(tmp_path):
     engine = _engine(tmp_path, FakeStripeAPI({}))
     raw = b'{"id": "evt_1"}'
-    wrong = _signature(raw, secret="whsec_someone_else")
+    ts = int(time.time())
+    wrong = _signature(raw, ts=ts, secret="whsec_someone_else")
 
-    assert engine.verify_signature(raw, f"t=1734300000,v1={wrong},v1={'0' * 64}") is False
-    assert engine.verify_signature(raw, "t=1734300000,v0=abc") is False
-    assert engine.verify_signature(raw, f"v1={_signature(raw)}") is False  # no timestamp
-    assert engine.verify_signature(raw, "t=1734300000,v1=café") is False  # non-ASCII must not raise
+    assert engine.verify_signature(raw, f"t={ts},v1={wrong},v1={'0' * 64}") is False
+    assert engine.verify_signature(raw, f"t={ts},v0=abc") is False
+    assert engine.verify_signature(raw, f"v1={_signature(raw, ts=ts)}") is False  # no timestamp
+    assert engine.verify_signature(raw, f"t={ts},v1=café") is False  # non-ASCII must not raise
+
+
+def test_signature_rejects_expired_timestamp(tmp_path):
+    engine = _engine(tmp_path, FakeStripeAPI({}))
+    raw = b'{"id": "evt_1"}'
+    ts = int(time.time()) - 400
+
+    assert engine.verify_signature(raw, f"t={ts},v1={_signature(raw, ts=ts)}") is False
+
+
+def test_signature_rejects_future_timestamp(tmp_path):
+    engine = _engine(tmp_path, FakeStripeAPI({}))
+    raw = b'{"id": "evt_1"}'
+    ts = int(time.time()) + 400
+
+    assert engine.verify_signature(raw, f"t={ts},v1={_signature(raw, ts=ts)}") is False
+
+
+def test_signature_rejects_malformed_timestamp(tmp_path):
+    engine = _engine(tmp_path, FakeStripeAPI({}))
+    raw = b'{"id": "evt_1"}'
+
+    assert engine.verify_signature(raw, f"t=not-an-int,v1={_signature(raw, ts='not-an-int')}") is False
 
 
 def test_webhook_with_rotated_secret_signatures_is_ingested(tmp_path):

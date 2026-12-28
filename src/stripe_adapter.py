@@ -22,6 +22,7 @@ the price id, so ghost-access detection sees its status and the drift report can
 Every other status (`active`, `trialing`, `past_due`, `unpaid`, `paused`, `incomplete`, or one Stripe adds
 later) with an unmapped price still fails fast.
 """
+import http.client
 import json
 import math
 import os
@@ -66,6 +67,9 @@ class StripeHTTPClient:
         if not 1 <= page_size <= 100:
             raise ValueError("page_size must be between 1 and 100 (Stripe's list limit)")
         self.price_to_plan = dict(price_to_plan or {})
+        for plan in self.price_to_plan.values():
+            if not isinstance(plan, str) or plan not in PLAN_MRR:
+                raise ValueError(f"unknown plan {plan!r} in price_to_plan (plans: {', '.join(PLAN_MRR)})")
         self.base_url = base_url.rstrip("/")
         self.stripe_version = stripe_version
         self.page_size = page_size
@@ -102,12 +106,17 @@ class StripeHTTPClient:
         request = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with self._urlopen(request, timeout=self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
+                data = json.loads(response.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                raise StripeAPIError("invalid Stripe response: expected JSON object")
+            return data
         except urllib.error.HTTPError as exc:
             error_cls = StripeNotFound if exc.code == 404 else StripeAPIError
             raise error_cls(_error_message(exc), exc.code) from exc
         except urllib.error.URLError as exc:
             raise StripeAPIError(f"network error: {exc.reason}") from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise StripeAPIError(f"invalid Stripe response: {exc}") from exc
 
     def _normalize(self, sub: Dict[str, Any]) -> Dict[str, Any]:
         customer = sub["customer"]

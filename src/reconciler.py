@@ -13,6 +13,10 @@ def _is_active(sub: Optional[Dict[str, Any]]) -> bool:
     return sub is not None and sub.get("status") in ACTIVE_STATUSES
 
 
+def _is_paid_active(sub: Optional[Dict[str, Any]]) -> bool:
+    return _is_active(sub) and sub.get("plan") != "free"
+
+
 def _implied_plan(sub: Optional[Dict[str, Any]]) -> str:
     return sub["plan"] if _is_active(sub) else "free"
 
@@ -27,6 +31,7 @@ class DriftItem:
     mrr_delta_cents: int
     recommended_action: str
     stripe_mrr_cents: int = 0  # what the canonical Stripe subscription bills per month (0 if not entitled)
+    stripe_status: str = ""  # live Stripe lifecycle status to project when this repair is applied
 
 
 @dataclass
@@ -205,6 +210,9 @@ class LedgerReconciler:
         sub_ids = [s["id"] for s in snapshot_subs]
         if local and local["subscription_id"] and local["subscription_id"] not in sub_ids:
             sub_ids.append(local["subscription_id"])
+        for s in self.engine.customer_subscriptions(cid):
+            if s["id"] not in sub_ids:
+                sub_ids.append(s["id"])
         fresh_subs = [s for s in (self._retrieve_or_none(sid) for sid in sub_ids) if s is not None]
         return self._diff_customer(cid, fresh_subs, local)
 
@@ -213,7 +221,7 @@ class LedgerReconciler:
     ) -> List[DriftItem]:
         # Oldest first when Stripe gives `created`; otherwise list order is kept (stable sort).
         subs = sorted(subs, key=lambda s: s.get("created") or 0)
-        active = [s for s in subs if _is_active(s)]
+        active = [s for s in subs if _is_paid_active(s)]
         local_plan = local["plan"] if local else "free"
         drifts: List[DriftItem] = []
 
@@ -228,6 +236,7 @@ class LedgerReconciler:
                     stripe_plan=active[0]["plan"],
                     mrr_delta_cents=sum(self._monthly(s) for s in active[1:]),
                     recommended_action="flag_duplicate_sub_before_invoice",
+                    stripe_status=active[0].get("status", "active"),
                 )
             )
 
@@ -235,11 +244,11 @@ class LedgerReconciler:
         #    whatever order Stripe listed them in; otherwise the newest.
         sub = active[0] if active else (subs[-1] if subs else None)
 
-        stripe_active = _is_active(sub)
+        stripe_active = _is_paid_active(sub)
         stripe_plan = _implied_plan(sub)
         stripe_mrr = self._monthly(sub) if stripe_active else 0
 
-        local_active = local is not None and local["status"] in ACTIVE_STATUSES and local["plan"] != "free"
+        local_active = _is_paid_active(local)
         local_mrr = local["mrr_cents"] if local else 0
 
         if local_active and not stripe_active:
@@ -253,6 +262,7 @@ class LedgerReconciler:
                     stripe_plan="free",
                     mrr_delta_cents=local_mrr,
                     recommended_action="revoke_to_free",
+                    stripe_status=sub.get("status", "") if sub else "",
                 )
             )
         elif stripe_active and not local_active:
@@ -267,6 +277,7 @@ class LedgerReconciler:
                     mrr_delta_cents=stripe_mrr,
                     recommended_action="restore_paid_access",
                     stripe_mrr_cents=stripe_mrr,
+                    stripe_status=sub.get("status", "active"),
                 )
             )
         elif stripe_active and local_active and stripe_plan != local_plan:
@@ -280,37 +291,36 @@ class LedgerReconciler:
                     mrr_delta_cents=abs(local_mrr - stripe_mrr),
                     recommended_action=f"sync_plan_to_{stripe_plan}",
                     stripe_mrr_cents=stripe_mrr,
+                    stripe_status=sub.get("status", "active"),
                 )
             )
         return drifts
 
     def _enqueue_repair(self, conn, d: DriftItem, auto_restore_payers: bool) -> Dict[str, Any]:
         """Caller must hold the customer's lock. Safe payer restores auto-apply; the rest wait for approval."""
-        target_status = "active" if d.stripe_plan != "free" else "canceled"
+        target_status = "canceled" if d.stripe_plan == "free" else (d.stripe_status or "active")
         is_safe_restore = d.drift_type == "locked_out_payer" and auto_restore_payers
         status = "auto_applied" if is_safe_restore else "pending_approval"
 
-        existing = None
-        if status == "pending_approval":
-            # At most one pending repair per (customer, drift_type): refresh it instead of piling up.
-            existing = conn.execute(
-                """
-                SELECT repair_id FROM repair_queue
-                WHERE customer_id = ? AND drift_type = ? AND status = 'pending_approval'
-                ORDER BY repair_id LIMIT 1
-                """,
-                (d.customer_id, d.drift_type),
-            ).fetchone()
+        # At most one pending repair per (customer, drift_type): refresh/reuse it instead of piling up.
+        existing = conn.execute(
+            """
+            SELECT repair_id FROM repair_queue
+            WHERE customer_id = ? AND drift_type = ? AND status = 'pending_approval'
+            ORDER BY repair_id LIMIT 1
+            """,
+            (d.customer_id, d.drift_type),
+        ).fetchone()
 
         if existing:
             repair_id = existing["repair_id"]
             conn.execute(
                 """
                 UPDATE repair_queue
-                SET subscription_id = ?, local_plan = ?, target_plan = ?, target_status = ?, mrr_delta_cents = ?
+                SET subscription_id = ?, local_plan = ?, target_plan = ?, target_status = ?, mrr_delta_cents = ?, status = ?
                 WHERE repair_id = ?
                 """,
-                (d.subscription_id, d.local_plan, d.stripe_plan, target_status, d.mrr_delta_cents, repair_id),
+                (d.subscription_id, d.local_plan, d.stripe_plan, target_status, d.mrr_delta_cents, status, repair_id),
             )
         else:
             cur = conn.execute(
@@ -353,9 +363,11 @@ class LedgerReconciler:
                 # the primary's plan, and writing that over local_entitlements would repoint the customer.
                 if new_status == "approved_applied" and row["drift_type"] != "duplicate_subscription":
                     # A restore or plan sync books what the re-read subscription bills; a revocation books 0.
-                    mrr_cents = self._monthly(fresh) if _is_active(fresh) and row["target_plan"] != "free" else None
+                    entitled = _is_active(fresh) and row["target_plan"] != "free"
+                    mrr_cents = self._monthly(fresh) if entitled else None
+                    apply_status = fresh["status"] if entitled else row["target_status"]
                     self._apply_entitlement_fix(
-                        conn, row["customer_id"], row["subscription_id"], row["target_plan"], row["target_status"],
+                        conn, row["customer_id"], row["subscription_id"], row["target_plan"], apply_status,
                         mrr_cents=mrr_cents,
                     )
                 conn.execute("UPDATE repair_queue SET status = ? WHERE repair_id = ?", (new_status, repair_id))
@@ -383,13 +395,13 @@ class LedgerReconciler:
             local = self.engine.get_entitlement(row["customer_id"])
             local_sub_id = local["subscription_id"] if local else None
             if local_sub_id and local_sub_id != row["subscription_id"]:
-                if _is_active(self._retrieve_or_none(local_sub_id)):
+                if _is_paid_active(self._retrieve_or_none(local_sub_id)):
                     return True
-            if _is_active(fresh):
+            if _is_paid_active(fresh):
                 return True
             # ...or on a subscription we have not projected yet (resubscribed under a new id, webhook
             # still in flight): look at everything the customer has before taking access away.
-            return any(_is_active(s) for s in self.engine.customer_subscriptions(row["customer_id"]))
+            return any(_is_paid_active(s) for s in self.engine.customer_subscriptions(row["customer_id"]))
 
         # Restore / plan sync: only valid if Stripe still implies exactly the target plan.
         return _implied_plan(fresh) != row["target_plan"]

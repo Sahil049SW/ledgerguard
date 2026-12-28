@@ -4,6 +4,7 @@ import inspect
 import json
 import sqlite3
 import threading
+import time
 from typing import Dict, Any, List, Protocol, Optional
 
 PLAN_MRR = {"free": 0, "basic": 29, "pro": 99}  # default monthly plan prices, in dollars
@@ -49,6 +50,9 @@ def canonical_subscription(subs: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     newest is reported. Order is by Stripe's `created`, list order breaks ties.
     """
     ordered = sorted(subs, key=lambda s: s.get("created") or 0)
+    paid = [s for s in ordered if s.get("status") in ENTITLED_STATUSES and s.get("plan") != "free"]
+    if paid:
+        return paid[0]
     entitled = [s for s in ordered if s.get("status") in ENTITLED_STATUSES]
     return entitled[0] if entitled else (ordered[-1] if ordered else None)
 
@@ -129,13 +133,19 @@ class LedgerGuardEngine:
                 self._locks[customer_id] = threading.Lock()
             return self._locks[customer_id]
 
-    def verify_signature(self, raw_body: bytes, signature_header: str) -> bool:
+    def verify_signature(self, raw_body: bytes, signature_header: str, tolerance: int = 300) -> bool:
         # Stripe-style t=timestamp,v1=hex_digest verification. During a webhook secret rotation Stripe
         # signs with both secrets and sends several v1= entries: accept the event if any one matches.
         pairs = [item.split("=", 1) for item in signature_header.split(",") if "=" in item]
         ts = next((v for k, v in pairs if k == "t"), "")
         candidates = [v for k, v in pairs if k == "v1" and v]
         if not ts or not candidates:
+            return False
+        try:
+            ts_int = int(ts)
+        except ValueError:
+            return False
+        if abs(time.time() - ts_int) > tolerance:
             return False
         signed_payload = f"{ts}.".encode("utf-8") + raw_body
         expected = hmac.new(self.webhook_secret, signed_payload, hashlib.sha256).hexdigest().encode("ascii")

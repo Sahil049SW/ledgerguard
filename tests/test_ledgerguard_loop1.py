@@ -1,6 +1,7 @@
 import hmac
 import hashlib
 import json
+import time
 import pytest
 from src.ledger_engine import LedgerGuardEngine
 
@@ -20,7 +21,8 @@ class FakeStripeAPI:
         return list(self.subscriptions.values())
 
 
-def sign_payload(payload: dict, ts: int = 1734300000) -> tuple[bytes, str]:
+def sign_payload(payload: dict, ts=None) -> tuple[bytes, str]:
+    ts = int(time.time()) if ts is None else ts
     raw = json.dumps(payload).encode("utf-8")
     digest = hmac.new(SECRET.encode("utf-8"), f"{ts}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
     return raw, f"t={ts},v1={digest}"

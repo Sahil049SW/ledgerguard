@@ -88,6 +88,10 @@ class LedgerGuardHandler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         path = self.path.split("?", 1)[0]
         try:
+            for header in self.headers.get_all("Transfer-Encoding") or []:
+                if any(token.strip().lower() not in ("", "identity") for token in header.split(",")):
+                    self.close_connection = True
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "chunked Transfer-Encoding is not supported")
             status, body = self._route(method, path)
         except ApiError as exc:
             status, body = exc.status, {"error": str(exc)}

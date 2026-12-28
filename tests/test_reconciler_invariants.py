@@ -1,5 +1,7 @@
 import threading
 
+import pytest
+
 from src.ledger_engine import LedgerGuardEngine
 from src.reconciler import LedgerReconciler
 from tests.test_ledgerguard_loop1 import FakeStripeAPI, SECRET, sign_payload
@@ -176,3 +178,119 @@ def test_approve_still_applies_when_stripe_unchanged(tmp_path):
 
     assert result["status"] == "approved_applied"
     assert engine.get_entitlement("cus_2")["plan"] == "free"
+
+
+class StaleBulkListStripe(FakeStripeAPI):
+    """The first bulk list is a stale snapshot; customer-filtered lists and retrieves are live."""
+
+    def __init__(self, live, listed):
+        super().__init__(live)
+        self.listed = listed
+        self.list_calls = 0
+
+    def list_subscriptions(self, customer=None):
+        self.list_calls += 1
+        if customer is None and self.list_calls == 1:
+            return [dict(s) for s in self.listed]
+        return [dict(s) for s in self.subscriptions.values() if customer in (None, s["customer"])]
+
+
+def test_live_subscription_created_mid_run_prevents_false_ghost_access(tmp_path):
+    fake = StaleBulkListStripe(
+        live={
+            "sub_old": {"id": "sub_old", "customer": "cus_1", "plan": "pro", "status": "canceled", "created": 100},
+            "sub_new": {"id": "sub_new", "customer": "cus_1", "plan": "pro", "status": "active", "created": 200},
+        },
+        listed=[{"id": "sub_old", "customer": "cus_1", "plan": "pro", "status": "canceled", "created": 100}],
+    )
+    engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, fake)
+    reconciler = LedgerReconciler(engine)
+    with engine._conn() as conn:  # local still active on sub_old: its cancel webhook was lost
+        reconciler._apply_entitlement_fix(conn, "cus_1", "sub_old", "pro", "active")
+
+    report = reconciler.run_reconciliation()
+
+    assert report["drift_count"] == 0
+    assert report["repairs"] == []
+
+
+def test_active_free_plan_subscription_emits_no_drift(tmp_path):
+    fake = FakeStripeAPI({
+        "sub_free": {"id": "sub_free", "customer": "cus_free", "plan": "free", "status": "active"},
+    })
+    engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, fake)
+
+    result = LedgerReconciler(engine).run_reconciliation()
+
+    assert result["drift_count"] == 0
+    assert result["repairs"] == []
+    with engine._conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM repair_queue").fetchone()[0] == 0
+
+
+def test_pending_payer_restore_is_reused_when_auto_restore_turns_on(tmp_path):
+    fake = FakeStripeAPI({
+        "sub_vip": {"id": "sub_vip", "customer": "cus_vip", "plan": "pro", "status": "active"},
+    })
+    engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, fake)
+    reconciler = LedgerReconciler(engine)
+
+    first = reconciler.run_reconciliation(auto_restore_payers=False)
+    repair_id = first["repairs"][0]["repair_id"]
+    assert first["repairs"][0]["status"] == "pending_approval"
+
+    second = reconciler.run_reconciliation(auto_restore_payers=True)
+
+    assert [r["repair_id"] for r in second["repairs"]] == [repair_id]
+    assert second["repairs"][0]["status"] == "auto_applied"
+    with engine._conn() as conn:
+        rows = conn.execute("SELECT repair_id, status FROM repair_queue").fetchall()
+    assert [(r["repair_id"], r["status"]) for r in rows] == [(repair_id, "auto_applied")]
+    assert engine.get_entitlement("cus_vip")["plan"] == "pro"
+
+
+@pytest.mark.parametrize("status", ["trialing", "past_due"])
+def test_auto_applied_restore_preserves_stripe_status(tmp_path, status):
+    fake = FakeStripeAPI({
+        "sub_vip": {"id": "sub_vip", "customer": "cus_vip", "plan": "pro", "status": status},
+    })
+    engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, fake)
+
+    LedgerReconciler(engine).run_reconciliation(auto_restore_payers=True)
+
+    ent = engine.get_entitlement("cus_vip")
+    assert (ent["plan"], ent["status"]) == ("pro", status)
+
+
+@pytest.mark.parametrize("status", ["trialing", "past_due"])
+def test_approved_restore_preserves_stripe_status(tmp_path, status):
+    fake = FakeStripeAPI({
+        "sub_vip": {"id": "sub_vip", "customer": "cus_vip", "plan": "pro", "status": status},
+    })
+    engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, fake)
+    reconciler = LedgerReconciler(engine)
+    report = reconciler.run_reconciliation(auto_restore_payers=False)
+    repair_id = report["repairs"][0]["repair_id"]
+    assert reconciler._get_repair(repair_id)["target_status"] == status
+
+    result = reconciler.approve_repair(repair_id)
+
+    assert result["status"] == "approved_applied"
+    ent = engine.get_entitlement("cus_vip")
+    assert (ent["plan"], ent["status"]) == ("pro", status)
+
+
+def test_older_active_free_sub_does_not_override_newer_paid_sub(tmp_path):
+    fake = FakeStripeAPI({
+        "sub_free": {"id": "sub_free", "customer": "cus_1", "plan": "free", "status": "active", "created": 100},
+        "sub_pro": {"id": "sub_pro", "customer": "cus_1", "plan": "pro", "status": "active", "created": 200},
+    })
+    engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, fake)
+
+    _project(engine, "cus_1", "sub_free", "evt_free")
+
+    ent = engine.get_entitlement("cus_1")
+    assert (ent["plan"], ent["subscription_id"], ent["status"]) == ("pro", "sub_pro", "active")
+    report = LedgerReconciler(engine).run_reconciliation()
+    assert report["drift_count"] == 0
+    assert report["repairs"] == []

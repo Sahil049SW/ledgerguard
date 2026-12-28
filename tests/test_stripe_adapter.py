@@ -1,3 +1,4 @@
+import http.client
 import io
 import json
 import urllib.error
@@ -16,6 +17,22 @@ class FakeResponse:
         self._body = json.dumps(body).encode("utf-8")
 
     def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class RawResponse:
+    def __init__(self, body):
+        self._body = body
+
+    def read(self):
+        if isinstance(self._body, Exception):
+            raise self._body
         return self._body
 
     def __enter__(self):
@@ -102,6 +119,35 @@ def test_plan_resolution_order_and_unmapped_price():
         client.retrieve_subscription("sub_3")
 
 
+def test_unknown_price_to_plan_value_rejected():
+    with pytest.raises(ValueError, match="unknown plan"):
+        StripeHTTPClient("sk_test", price_to_plan={"price_123": "enterprise"})
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("timed out"), http.client.IncompleteRead(b"{")])
+def test_mid_read_errors_become_stripe_api_error(exc):
+    client = StripeHTTPClient("sk_test", urlopen=lambda request, timeout=None: RawResponse(exc))
+
+    with pytest.raises(StripeAPIError):
+        client.retrieve_subscription("sub_1")
+
+
+@pytest.mark.parametrize("body", [b'{"id": "sub_1"', b"not json"])
+def test_truncated_or_invalid_json_becomes_stripe_api_error(body):
+    client = StripeHTTPClient("sk_test", urlopen=lambda request, timeout=None: RawResponse(body))
+
+    with pytest.raises(StripeAPIError):
+        client.retrieve_subscription("sub_1")
+
+
+@pytest.mark.parametrize("body", [b"null", b"[]"])
+def test_non_object_json_becomes_stripe_api_error(body):
+    client = StripeHTTPClient("sk_test", urlopen=lambda request, timeout=None: RawResponse(body))
+
+    with pytest.raises(StripeAPIError, match="expected JSON object"):
+        client.retrieve_subscription("sub_1")
+
+
 def test_subscription_id_is_url_escaped():
     fake = FakeUrlopen(stripe_sub("sub/../x", "cus_1"))
     StripeHTTPClient("sk_test", urlopen=fake).retrieve_subscription("sub/../x")
@@ -171,7 +217,8 @@ def test_engine_projects_from_live_api_not_webhook_payload(tmp_path):
 def test_reconciler_runs_end_to_end_on_adapter(tmp_path):
     # Local row exists for a sub Stripe no longer has (404): reconciler treats it as ghost access.
     fake = FakeUrlopen(
-        {"object": "list", "has_more": False, "data": []},
+        {"object": "list", "has_more": False, "data": []},  # bulk list
+        {"object": "list", "has_more": False, "data": []},  # live customer-filtered list under lock
         http_error(404, "No such subscription: 'sub_gone'"),
     )
     engine = LedgerGuardEngine(str(tmp_path / "ledger.db"), SECRET, StripeHTTPClient("sk_test", urlopen=fake))
