@@ -177,15 +177,12 @@ tests/                    failure reproductions + both loops + report, adapter, 
 - `past_due` (Stripe is still retrying payment) counts as still entitled: webhooks keep access and the reconciler does not flag it. If Stripe later cancels and that webhook is lost, the customer shows up as `ghost_access` and the revocation waits for approval.
 - One plan per subscription. Additional subscription items (add-ons) are not priced.
 
-## Working with us: Silent Failure Audit
+## Billing Bug Fix
 
-**$149 one-time Silent Failure Audit.** Offer details: https://sahil-portfolio-14d.pages.dev/#silent-failure-audit
+I'll find and fix up to 3 billing or webhook bugs and deliver them as a pull request with tests within 5 days. $249 flat, paid after you merge.
 
-Pay: https://wise.com/pay/r/13sEZQwK3deKoxU
-
-After paying, email your read-only GitHub repo link and Stripe read-only access (plus optional scrubbed non-PII status CSV) to `swainsahil079@gmail.com` to start the 48-hour clock.
-
-You can also run the read-only check locally yourself, or share `Subscriptions: Read` access (plus a scrubbed, non-PII status CSV for ghost-access/locked-out checks). We deliver the report within 48 hours and walk through it async or in a 15-minute review call. We can also quote a fixed-price fix PR.
+- Details: https://sahil-portfolio-14d.pages.dev/#silent-failure-audit
+- Start: email swainsahil079@gmail.com with your repo link. Read access is enough to start.
 
 ## Working with us: retainers
 
